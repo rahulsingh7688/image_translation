@@ -1,0 +1,163 @@
+# GPU-Enabled Dockerfile for PDF Translation with CUDA Support
+# Use this for systems with NVIDIA GPUs
+
+# ============================================
+# Stage 1: Base Image with CUDA Support
+# ============================================
+FROM nvidia/cuda:11.8.0-cudnn8-runtime-ubuntu22.04 AS base
+
+# Set environment variables
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    CUDA_HOME=/usr/local/cuda \
+    PATH=/usr/local/cuda/bin:$PATH \
+    LD_LIBRARY_PATH=/usr/local/cuda/lib64:$LD_LIBRARY_PATH
+
+# -------------------------------
+# Install Python 3.12
+# -------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    software-properties-common \
+    wget \
+    curl \
+    ca-certificates \
+ && add-apt-repository ppa:deadsnakes/ppa \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+    python3.12 \
+    python3.12-dev \
+    python3.12-distutils \
+    python3-pip \
+ && update-alternatives --install /usr/bin/python python /usr/bin/python3.12 1 \
+ && update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.12 1 \
+ && rm -rf /var/lib/apt/lists/*
+
+# Upgrade pip
+RUN python -m pip install --upgrade pip setuptools wheel
+
+# -------------------------------
+# System build dependencies
+# -------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    build-essential \
+    autoconf \
+    automake \
+    libtool \
+    pkg-config \
+    libleptonica-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+# -------------------------------
+# Build jbig2enc from source
+# -------------------------------
+RUN git clone https://github.com/agl/jbig2enc.git && \
+    cd jbig2enc && \
+    ./autogen.sh && \
+    ./configure && \
+    make -j$(nproc) && \
+    make install && \
+    ldconfig && \
+    cd / && rm -rf jbig2enc
+
+# -------------------------------
+# OCR & runtime dependencies
+# -------------------------------
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ocrmypdf \
+    tesseract-ocr \
+    tesseract-ocr-eng \
+    tesseract-ocr-hin \
+    ghostscript \
+    qpdf \
+    pngquant \
+    unpaper \
+    fonts-noto \
+    fonts-noto-cjk \
+    fonts-noto-unhinted \
+    fonts-noto-color-emoji \
+    fonts-noto-extra \
+    libglib2.0-0 \
+    libgl1 \
+    libgomp1 \
+ && rm -rf /var/lib/apt/lists/*
+
+# ============================================
+# Stage 2: Python Dependencies with GPU Support
+# ============================================
+FROM base AS dependencies
+
+WORKDIR /app
+
+# Copy requirements
+COPY requirements.txt .
+
+# Install PyTorch with CUDA support
+RUN pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu118
+
+# Install other Python packages
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir legacy-cgi
+
+# Verify CUDA installation
+RUN python -c "import torch; print(f'PyTorch version: {torch.__version__}'); print(f'CUDA available: {torch.cuda.is_available()}'); print(f'CUDA version: {torch.version.cuda if torch.cuda.is_available() else \"N/A\"}')"
+
+# Pre-download translation models
+RUN python -c "from transformers import MarianTokenizer, MarianMTModel; \
+    print('Downloading en->hi model...'); \
+    MarianTokenizer.from_pretrained('Helsinki-NLP/opus-mt-en-hi'); \
+    MarianMTModel.from_pretrained('Helsinki-NLP/opus-mt-en-hi'); \
+    print('Downloading hi->en model...'); \
+    MarianTokenizer.from_pretrained('Helsinki-NLP/opus-mt-hi-en'); \
+    MarianMTModel.from_pretrained('Helsinki-NLP/opus-mt-hi-en'); \
+    print('Models downloaded successfully')"
+
+# ============================================
+# Stage 3: Final Application Image
+# ============================================
+FROM base AS final
+
+WORKDIR /app
+
+# Copy Python packages from dependencies stage
+COPY --from=dependencies /usr/local/lib/python3.12/dist-packages /usr/local/lib/python3.12/dist-packages
+COPY --from=dependencies /usr/local/bin /usr/local/bin
+COPY --from=dependencies /root/.cache /root/.cache
+
+# Copy application code
+COPY . .
+
+# Create necessary directories
+RUN mkdir -p output_pdfs temp work/output_pdfs Notebook/temp && \
+    chmod -R 777 output_pdfs temp work Notebook
+
+# -------------------------------
+# Streamlit configuration
+# -------------------------------
+ENV STREAMLIT_SERVER_PORT=7860 \
+    STREAMLIT_SERVER_HEADLESS=true \
+    STREAMLIT_BROWSER_GATHER_USAGE_STATS=false \
+    STREAMLIT_SERVER_ADDRESS=0.0.0.0 \
+    STREAMLIT_SERVER_ENABLE_CORS=false \
+    STREAMLIT_SERVER_ENABLE_XSRF_PROTECTION=true
+
+# -------------------------------
+# Application configuration
+# -------------------------------
+ENV PYTHONPATH=/app \
+    USE_GPU_TRANSLATION=true \
+    DEFAULT_BATCH_SIZE=16 \
+    CUDA_VISIBLE_DEVICES=0
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:7860/_stcore/health || exit 1
+
+# Expose port
+EXPOSE 7860
+
+# Default command
+CMD ["streamlit", "run", "app.py", "--server.port=7860", "--server.address=0.0.0.0"]

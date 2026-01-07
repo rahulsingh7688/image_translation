@@ -1,16 +1,59 @@
 from typing import Tuple, List, Dict, Any
-import statistics, asyncio, nest_asyncio, fitz, re
+import statistics, asyncio, fitz, re
 
-nest_asyncio.apply()
+# Try to apply nest_asyncio, but don't fail if it doesn't work
+try:
+    import nest_asyncio
+    nest_asyncio.apply()
+except Exception:
+    pass  # nest_asyncio not needed or incompatible with current event loop
 
 from .utils import normalize_color, Span, Line, Block, rect_iou, rect_center, point_in_rect, center_dist
 from .constants import _TR
+from .gpu_translator import get_translation_manager
+import time
+
+# Global flag to use GPU translation
+USE_GPU_TRANSLATION = True
 
 def translate_text(text: str, src: str, dest: str) -> str:
+    """Translate text using GPU-accelerated models or fallback to Google Translate"""
+    if USE_GPU_TRANSLATION:
+        try:
+            manager = get_translation_manager()
+            result = manager.translate_texts([text], src, dest, batch_size=1)[0]
+            # normalize whitespace and avoid spaces before punctuation/danda
+            result = "\n".join(" ".join(line.split()) for line in result.splitlines())
+            result = re.sub(r"\s+([,.;:!?\u0964])", r"\1", result)
+            return result
+        except Exception as e:
+            print(f"[GPU translate] {type(e).__name__}: {e}, falling back to Google Translate")
+            # Fallback to original Google Translate
+            return _translate_google(text, src, dest)
+    else:
+        return _translate_google(text, src, dest)
+
+def _translate_google(text: str, src: str, dest: str) -> str:
+    """Original Google Translate implementation"""
     try:
         res = _TR.translate(text, src=src, dest=dest)
         if asyncio.iscoroutine(res):
-            loop = asyncio.get_event_loop(); res = loop.run_until_complete(res)
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    # If loop is already running, create a new one
+                    import concurrent.futures
+                    with concurrent.futures.ThreadPoolExecutor() as executor:
+                        future = executor.submit(asyncio.run, res)
+                        res = future.result()
+                else:
+                    res = loop.run_until_complete(res)
+            except Exception:
+                # Fallback: try asyncio.run
+                try:
+                    res = asyncio.run(res)
+                except Exception:
+                    pass  # Use res as-is
         out = getattr(res, "text", text)
         # normalize whitespace and avoid spaces before punctuation/danda
         out = "\n".join(" ".join(line.split()) for line in out.splitlines())
@@ -18,6 +61,25 @@ def translate_text(text: str, src: str, dest: str) -> str:
         return out
     except Exception as e:
         print(f"[translate] {type(e).__name__}: {e}"); return text
+
+def translate_texts_batch(texts: List[str], src: str, dest: str, batch_size: int = 16) -> List[str]:
+    """Batch translate multiple texts for better GPU utilization"""
+    if USE_GPU_TRANSLATION:
+        try:
+            manager = get_translation_manager()
+            results = manager.translate_texts(texts, src, dest, batch_size)
+            # Normalize all results
+            normalized_results = []
+            for result in results:
+                result = "\n".join(" ".join(line.split()) for line in result.splitlines())
+                result = re.sub(r"\s+([,.;:!?\u0964])", r"\1", result)
+                normalized_results.append(result)
+            return normalized_results
+        except Exception as e:
+            print(f"[GPU batch translate] {type(e).__name__}: {e}, falling back to individual translation")
+            return [translate_text(text, src, dest) for text in texts]
+    else:
+        return [translate_text(text, src, dest) for text in texts]
 
 # ------------------ original style extraction ------------------
 def extract_original_page_objects(input_pdf: str) -> Dict[int, List[Dict[str, Any]]]:

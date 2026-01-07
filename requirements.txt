@@ -4,3 +4,9 @@ pillow
 ocrmypdf
 googletrans
 nest_asyncio
+torch
+transformers
+sentencepiece
+sacremoses
+accelerate
+tqdm

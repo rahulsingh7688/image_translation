@@ -1,0 +1,112 @@
+version: '3.8'
+
+services:
+  # CPU-only version (default)
+  pdf-translator-cpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pdf-translator-cpu
+    ports:
+      - "7860:7860"
+    volumes:
+      - ./work:/app/work
+      - ./output_pdfs:/app/output_pdfs
+      - ./temp:/app/temp
+    environment:
+      - STREAMLIT_SERVER_PORT=7860
+      - USE_GPU_TRANSLATION=false
+      - DEFAULT_BATCH_SIZE=8
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7860/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # GPU-enabled version (requires NVIDIA GPU and nvidia-docker)
+  pdf-translator-gpu:
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu
+    container_name: pdf-translator-gpu
+    ports:
+      - "7861:7860"
+    volumes:
+      - ./work:/app/work
+      - ./output_pdfs:/app/output_pdfs
+      - ./temp:/app/temp
+    environment:
+      - STREAMLIT_SERVER_PORT=7860
+      - USE_GPU_TRANSLATION=true
+      - DEFAULT_BATCH_SIZE=16
+      - CUDA_VISIBLE_DEVICES=0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:7860/_stcore/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    profiles:
+      - gpu
+
+  # Batch processing service (CPU)
+  batch-processor-cpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: batch-processor-cpu
+    volumes:
+      - ./work:/app/work
+      - ./output_pdfs:/app/output_pdfs
+      - ./temp:/app/temp
+    environment:
+      - USE_GPU_TRANSLATION=false
+      - DEFAULT_BATCH_SIZE=8
+    command: >
+      bash -c "
+      echo 'Batch processor ready. Mount your PDFs to /app/work/input';
+      echo 'Results will be in /app/work/output';
+      tail -f /dev/null
+      "
+    profiles:
+      - batch
+
+  # Batch processing service (GPU)
+  batch-processor-gpu:
+    build:
+      context: .
+      dockerfile: Dockerfile.gpu
+    container_name: batch-processor-gpu
+    volumes:
+      - ./work:/app/work
+      - ./output_pdfs:/app/output_pdfs
+      - ./temp:/app/temp
+    environment:
+      - USE_GPU_TRANSLATION=true
+      - DEFAULT_BATCH_SIZE=16
+      - CUDA_VISIBLE_DEVICES=0
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    command: >
+      bash -c "
+      echo 'GPU Batch processor ready. Mount your PDFs to /app/work/input';
+      echo 'Results will be in /app/work/output';
+      tail -f /dev/null
+      "
+    profiles:
+      - batch-gpu
